@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import patch
+
 from pytest_homeassistant_custom_component.common import (
     async_capture_events,
     async_fire_mqtt_message,
@@ -17,6 +20,7 @@ DEVICE_SENSOR = "binary_sensor.test_device_connection_state"
 BROKER_SENSOR = "binary_sensor.mqtt_broker_connection_state"
 Z2M_BRIDGE_SENSOR = "binary_sensor.zigbee2mqtt_bridge_connection_state"
 TOPIC = "zigbee2mqtt/test_device/availability"
+BINARY_SENSOR = "custom_components.mqtt_connection_state.binary_sensor"
 
 
 # --------------------------------------------------------------------------- #
@@ -150,3 +154,74 @@ async def test_new_bridge_discovered_dynamically(
     async_fire_mqtt_message(hass, "othermqtt/bridge/state", '{"state": "online"}')
     await hass.async_block_till_done()
     assert hass.states.get(ent).state == "on"
+
+
+# --------------------------------------------------------------------------- #
+# Per-device sensor: recheck after the bridge comes online                     #
+# --------------------------------------------------------------------------- #
+
+
+async def test_bridge_online_recheck_does_not_block(
+    hass: HomeAssistant, init_device
+) -> None:
+    """The wait before the recheck must not hold up async_block_till_done.
+
+    Home Assistant waits for tracked tasks during the startup wrap-up, and the
+    retained bridge/state message arrives right then, so a wait in a tracked
+    task delayed every startup by about a minute.
+    """
+    async_fire_mqtt_message(hass, "zigbee2mqtt/bridge/state", '{"state": "online"}')
+    await asyncio.wait_for(hass.async_block_till_done(), timeout=5)
+
+
+async def test_bridge_online_recheck_resolves_silent_device(
+    hass: HomeAssistant, init_device
+) -> None:
+    """After the wait, a device that stayed silent still gets its topic rechecked."""
+    with (
+        patch(f"{BINARY_SENSOR}.BRIDGE_RECHECK_DELAY", 0),
+        patch(f"{BINARY_SENSOR}.find_connection_topic", return_value=TOPIC) as find,
+    ):
+        async_fire_mqtt_message(
+            hass, "zigbee2mqtt/bridge/state", '{"state": "online"}'
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    find.assert_called_once()
+
+
+async def test_bridge_online_recheck_skipped_when_device_reports(
+    hass: HomeAssistant, init_device
+) -> None:
+    """A device that sent a message in the last minute is not rechecked."""
+    async_fire_mqtt_message(hass, TOPIC, "online")
+    await hass.async_block_till_done()
+
+    with (
+        patch(f"{BINARY_SENSOR}.BRIDGE_RECHECK_DELAY", 0),
+        patch(f"{BINARY_SENSOR}.find_connection_topic") as find,
+    ):
+        async_fire_mqtt_message(
+            hass, "zigbee2mqtt/bridge/state", '{"state": "online"}'
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    find.assert_not_called()
+
+
+async def test_bridge_online_recheck_cancelled_on_unload(
+    hass: HomeAssistant, init_device
+) -> None:
+    """Unloading the entry cancels a pending recheck."""
+    with patch(f"{BINARY_SENSOR}.find_connection_topic") as find:
+        async_fire_mqtt_message(
+            hass, "zigbee2mqtt/bridge/state", '{"state": "online"}'
+        )
+        await hass.async_block_till_done()
+
+        assert await hass.config_entries.async_unload(init_device.entry_id)
+        await asyncio.wait_for(
+            hass.async_block_till_done(wait_background_tasks=True), timeout=5
+        )
+
+    find.assert_not_called()

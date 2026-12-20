@@ -48,6 +48,10 @@ from .helpers import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds to wait after a bridge comes online before rechecking a device topic
+# that has been silent, so the device gets a chance to report in first.
+BRIDGE_RECHECK_DELAY = 59
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -230,7 +234,25 @@ class MqttConnectionSensorEntity(BinarySensorEntity):
             )
             self.hass.async_create_task(_async_delayed_resolve())
 
-        async def _on_bridge_state(message: models.ReceiveMessage) -> None:
+        async def _async_bridge_recheck(topic: str) -> None:
+            # if a massage has been receive in the first minute after bride online state don't recheck.
+            await asyncio.sleep(BRIDGE_RECHECK_DELAY)
+            now2 = datetime.now(UTC)
+            if (
+                self._last_mqtt_message
+                and now2 - self._last_mqtt_message < timedelta(minutes=1)
+            ):
+                return
+
+            _LOGGER.debug(
+                "Bridge online on %s, check topic of %s",
+                topic,
+                self._device_name,
+            )
+            await _async_delayed_resolve()
+
+        @callback
+        def _on_bridge_state(message: models.ReceiveMessage) -> None:
             try:
                 payload = json.loads(message.payload)
             except ValueError:
@@ -244,21 +266,15 @@ class MqttConnectionSensorEntity(BinarySensorEntity):
                     and now - self._last_mqtt_message < timedelta(minutes=1)
                 ):
                     return
-                # if a massage has been receive in the first minute after bride online state don't recheck.
-                await asyncio.sleep(59)
-                now2 = datetime.now(UTC)
-                if (
-                    self._last_mqtt_message
-                    and now2 - self._last_mqtt_message < timedelta(minutes=1)
-                ):
-                    return
-
-                _LOGGER.debug(
-                    "Bridge online on %s, check topic of %s",
-                    message.topic,
-                    self._device_name,
+                # Home Assistant waits for tracked tasks while it starts up, and
+                # the retained bridge/state message arrives right then. Waiting in
+                # a background task tied to the entry keeps startup from stalling
+                # and cancels the wait when the entry is unloaded.
+                self.entry.async_create_background_task(
+                    self.hass,
+                    _async_bridge_recheck(message.topic),
+                    f"{DOMAIN} bridge recheck {self.entity_id}",
                 )
-                self.hass.async_create_task(_async_delayed_resolve())
 
         @callback
         def message_received(message: models.ReceiveMessage) -> None:
