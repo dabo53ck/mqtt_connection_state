@@ -17,4 +17,16 @@ jobs:
           # HA 2026.3+ requires Python 3.14; the integration targets 2026.9+.
           python-version: "3.14"
       - run: pip install -r requirements-test.txt
+      # The test package patches habluetooth.util.recover_adapter in every
+      # test, and habluetooth 10 no longer has it. pip takes the newest
+      # habluetooth, so install the version Home Assistant pins for its
+      # Bluetooth integration instead.
+      - run: |
+          pip install "$(python - <<'EOF'
+          import importlib.util, json, pathlib
+          root = pathlib.Path(importlib.util.find_spec("homeassistant").submodule_search_locations[0])
+          reqs = json.loads((root / "components/bluetooth/manifest.json").read_text())["requirements"]
+          print(next(r for r in reqs if r.startswith("habluetooth==")))
+          EOF
+          )"
       - run: pytest --cov=custom_components/mqtt_connection_state --cov-report=term-missing
